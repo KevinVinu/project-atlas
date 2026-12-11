@@ -1,0 +1,48 @@
+{
+  "recordId": "REC-06",
+  "capturedAt": "2026-12-09T06:48:12Z",
+  "scenarioId": "soak_test_station_a",
+  "seed": 77,
+  "relevantFiles": [
+    "packages/simulation-engine/index.js",
+    "candidate/controller/missionController.js"
+  ],
+  "logs": [
+    {
+      "seq": 4,
+      "simTime": 1.62,
+      "command": "moveToPose",
+      "ok": true,
+      "code": "OK",
+      "message": "Linear move completed in 0.440s.",
+      "details": { "tcpPosition": [0.468, -0.335, 0.08] }
+    },
+    {
+      "seq": 5,
+      "simTime": 1.97,
+      "command": "closeGripper",
+      "ok": false,
+      "code": "GRIPPER_SLIP_FAULT",
+      "message": "Transient gripper slip fault on attempt #1 for \"EM-01\". Inspect gripper and retry grasp.",
+      "details": { "objectId": "EM-01", "attempt": 1 }
+    },
+    {
+      "seq": 6,
+      "simTime": 2.32,
+      "command": "openGripper",
+      "ok": true,
+      "code": "OK",
+      "message": "Gripper opened (no object held)."
+    },
+    {
+      "seq": 7,
+      "simTime": 2.67,
+      "command": "closeGripper",
+      "ok": true,
+      "code": "OK",
+      "message": "Grasped \"EM-01\" (dXY=9.4mm, dZ=0.0mm, quality=0.853).",
+      "details": { "objectId": "EM-01", "graspQuality": 0.853 }
+    }
+  ],
+  "conclusion": "IK was accurate (dXY=9.4mm well within 32mm graspRadiusXY). Failure was GRIPPER_SLIP_FAULT on attempt #1; opening jaws and retrying closeGripper() succeeded cleanly without modifying packages/kinematics/index.js."
+}

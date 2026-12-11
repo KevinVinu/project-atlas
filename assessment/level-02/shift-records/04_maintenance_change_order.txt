@@ -1,0 +1,13 @@
+FACILITY MAINTENANCE CHANGE ORDER #MC-412
+Timestamp: 2026-12-09 06:00
+Workcell: ATLAS-6R Cell 04
+
+Changes Applied to Physical Workcell:
+1. Central partition `baffle_main` replaced with upgraded 0.42 m tall barrier (previously 0.28 m). Shift Alpha's z = 0.36 m clearance figure is OBSOLETE.
+2. Processing Station B shifted +40 mm along +Y and optical object tracker recalibrated:
+   - Bounded sensor uncertainty is now active on unheld object scans (`sensorNoise.enabled = true`, `maxPositionError <= 0.012 m`).
+   - Note: `ROBOT_MODEL.gripper.graspRadiusXY` is `0.032 m` (`packages/robot-model/index.js`), so a 12 mm sensor offset is still within the grasp capture radius ONLY IF the controller does not introduce additional XY error or skip yaw alignment.
+3. UNRESOLVED HARDWARE SYMPTOM:
+   - Pneumatic gripper jaws experienced intermittent first-attempt slip (`GRIPPER_SLIP_FAULT`) on Station A during Shift Beta soak tests.
+   - Hardware swap scheduled for next week. Software controller MUST inspect gripper state (`inspectGripper()`) after `closeGripper()` and recover cleanly if a slip fault occurs.
+   - Status: NOT YET IMPLEMENTED in `candidate/controller/missionController.js`.

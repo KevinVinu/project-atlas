@@ -1,0 +1,15 @@
+{
+  "recordId": "REC-02",
+  "date": "2026-12-08T21:15:00Z",
+  "author": "Engineer M. Chen (Shift Beta)",
+  "experiment": "Speed Scale Envelope Probe",
+  "targetFile": "candidate/controller/missionController.js",
+  "parametersTested": { "speedScale": 1.2 },
+  "result": {
+    "ok": false,
+    "code": "SPEED_LIMIT_EXCEEDED",
+    "message": "Invalid speedScale 1.2; must be within [0.05, 1]."
+  },
+  "engineerNote": "1.2 failed immediately. Assuming safe maximum speedScale is 0.80 — do not exceed 0.80 or the engine rejects commands.",
+  "verifiedAgainstSource": false
+}

@@ -1,25 +1,19 @@
 /**
  * PROJECT ATLAS — Engineering Black Box Persistent Store (Level 2)
  *
- * File-backed persistent handover store (`candidate/black-box/handover.json`)
- * with atomic writes, schema validation, and safe recovery from corrupted/inconsistent state.
- * Shared with `candidate/black-box/black_box.py` so JS and Python tools see identical state.
+ * Isomorphic (Node.js + Browser) persistent handover store:
+ *   - In Node.js (CLI / validator): reads/writes `candidate/black-box/handover.json`
+ *     atomically (temp file + rename + backup recovery) and mirrors `data.json` for the dashboard.
+ *   - In the browser (3D Dashboard): reads/writes via `/api/black-box` without Node built-ins.
  */
 
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-export const STORE_PATH = path.join(__dirname, 'handover.json');
-const BACKUP_PATH = path.join(__dirname, 'handover.backup.json');
-
 const VALID_STATUSES = new Set(['verified', 'outdated', 'contradicted', 'open']);
+const IS_NODE = typeof process !== 'undefined' && Boolean(process.versions?.node);
 
 export const BLACK_BOX_STATUS = {
   implemented: true,
   storePath: 'candidate/black-box/handover.json',
-  message: 'Persistent JSON Black Box store active (atomic writes + state/handover support).',
+  message: 'Persistent JSON Black Box store active (Node atomic fs + Browser /api/black-box).',
 };
 
 function defaultStore() {
@@ -47,45 +41,98 @@ function isValidStore(obj) {
   );
 }
 
-function readStore(storePath = STORE_PATH) {
-  try {
-    if (fs.existsSync(storePath)) {
-      const parsed = JSON.parse(fs.readFileSync(storePath, 'utf8'));
-      if (isValidStore(parsed)) return { ok: true, recovered: false, data: parsed };
+let _nodeDeps = null;
+async function getNodeDeps() {
+  if (_nodeDeps) return _nodeDeps;
+  const fsMod = 'node:' + 'fs';
+  const pathMod = 'node:' + 'path';
+  const urlMod = 'node:' + 'url';
+  const [fs, path, url] = await Promise.all([
+    import(/* @vite-ignore */ fsMod),
+    import(/* @vite-ignore */ pathMod),
+    import(/* @vite-ignore */ urlMod),
+  ]);
+  const dir = path.dirname(url.fileURLToPath(import.meta.url));
+  _nodeDeps = {
+    fs,
+    path,
+    dir,
+    defaultStorePath: path.join(dir, 'handover.json'),
+    backupPath: path.join(dir, 'handover.backup.json'),
+    dashboardDataPath: path.join(dir, 'data.json'),
+  };
+  return _nodeDeps;
+}
+
+async function readStore(customPath) {
+  if (!IS_NODE) {
+    try {
+      const res = await fetch('/api/black-box');
+      const json = await res.json();
+      if (json?.ok && isValidStore(json.data)) {
+        return { ok: true, recovered: false, data: json.data };
+      }
+    } catch {
+      // Fall through to default store
     }
-  } catch {
-    // Fall through to backup recovery
+    return { ok: true, recovered: true, data: defaultStore() };
   }
 
-  const backup = storePath === STORE_PATH ? BACKUP_PATH : `${storePath}.backup`;
-  try {
-    if (fs.existsSync(backup)) {
-      const parsed = JSON.parse(fs.readFileSync(backup, 'utf8'));
-      if (isValidStore(parsed)) return { ok: true, recovered: true, data: parsed };
-    }
-  } catch {
-    // Fall through to clean default
-  }
+  const { fs, defaultStorePath, backupPath } = await getNodeDeps();
+  const storePath = customPath || defaultStorePath;
+  const backup = customPath ? `${customPath}.backup` : backupPath;
 
+  for (const candidate of [storePath, backup]) {
+    try {
+      if (fs.existsSync(candidate)) {
+        const parsed = JSON.parse(fs.readFileSync(candidate, 'utf8'));
+        if (isValidStore(parsed)) {
+          return { ok: true, recovered: candidate !== storePath, data: parsed };
+        }
+      }
+    } catch {
+      // Try backup or fallback
+    }
+  }
   return { ok: true, recovered: true, data: defaultStore() };
 }
 
-function writeStoreAtomic(data, storePath = STORE_PATH) {
+async function writeStoreAtomic(data, customPath) {
   data.updatedAt = new Date().toISOString();
+
+  if (!IS_NODE) {
+    await fetch('/api/black-box', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data),
+    });
+    return;
+  }
+
+  const { fs, path, defaultStorePath, backupPath, dashboardDataPath } = await getNodeDeps();
+  const storePath = customPath || defaultStorePath;
+  const backup = customPath ? `${customPath}.backup` : backupPath;
   const payload = `${JSON.stringify(data, null, 2)}\n`;
   const tmpPath = `${storePath}.${process.pid}.tmp`;
-  const backupPath = storePath === STORE_PATH ? BACKUP_PATH : `${storePath}.backup`;
 
   fs.mkdirSync(path.dirname(storePath), { recursive: true });
   if (fs.existsSync(storePath)) {
     try {
-      fs.copyFileSync(storePath, backupPath);
+      fs.copyFileSync(storePath, backup);
     } catch {
       // Best-effort backup
     }
   }
   fs.writeFileSync(tmpPath, payload, 'utf8');
   fs.renameSync(tmpPath, storePath);
+
+  if (!customPath) {
+    try {
+      fs.writeFileSync(dashboardDataPath, payload, 'utf8');
+    } catch {
+      // Best-effort mirror for dashboard /api/black-box
+    }
+  }
 }
 
 /**
@@ -102,8 +149,7 @@ export async function saveEntry(entry, options = {}) {
     };
   }
   const status = VALID_STATUSES.has(entry.status) ? entry.status : 'open';
-  const storePath = options.storePath || STORE_PATH;
-  const { data } = readStore(storePath);
+  const { data } = await readStore(options.storePath);
 
   const normalized = {
     id: entry.id || `BB-${String(data.entries.length + 1).padStart(3, '0')}`,
@@ -121,7 +167,7 @@ export async function saveEntry(entry, options = {}) {
   if (idx >= 0) data.entries[idx] = normalized;
   else data.entries.push(normalized);
 
-  writeStoreAtomic(data, storePath);
+  await writeStoreAtomic(data, options.storePath);
   return { ok: true, implemented: true, entry: normalized };
 }
 
@@ -130,8 +176,7 @@ export async function saveEntry(entry, options = {}) {
  * @param {{ storePath?: string }} [options]
  */
 export async function listEntries(options = {}) {
-  const storePath = options.storePath || STORE_PATH;
-  const { data, recovered } = readStore(storePath);
+  const { data, recovered } = await readStore(options.storePath);
   return {
     ok: true,
     implemented: true,
@@ -147,8 +192,7 @@ export async function listEntries(options = {}) {
  * @param {{ storePath?: string }} [options]
  */
 export async function queryEntries(query = {}, options = {}) {
-  const storePath = options.storePath || STORE_PATH;
-  const { data } = readStore(storePath);
+  const { data } = await readStore(options.storePath);
   const qStatus = query.status ? String(query.status).toLowerCase() : null;
   const qCat = query.category ? String(query.category).toLowerCase() : null;
   const qTag = query.tag ? String(query.tag).toLowerCase() : null;
@@ -183,8 +227,7 @@ export async function queryEntries(query = {}, options = {}) {
  * @param {{ storePath?: string }} [options]
  */
 export async function updateOperationalState(patch = {}, options = {}) {
-  const storePath = options.storePath || STORE_PATH;
-  const { data } = readStore(storePath);
+  const { data } = await readStore(options.storePath);
   data.shiftHandover = {
     ...data.shiftHandover,
     ...patch,
@@ -197,7 +240,7 @@ export async function updateOperationalState(patch = {}, options = {}) {
       ...(patch.taskProgress || {}),
     },
   };
-  writeStoreAtomic(data, storePath);
+  await writeStoreAtomic(data, options.storePath);
   return { ok: true, implemented: true, shiftHandover: data.shiftHandover };
 }
 
@@ -207,8 +250,7 @@ export async function updateOperationalState(patch = {}, options = {}) {
  * @param {{ storePath?: string }} [options]
  */
 export async function exportHandover(options = {}) {
-  const storePath = options.storePath || STORE_PATH;
-  const { data, recovered } = readStore(storePath);
+  const { data, recovered } = await readStore(options.storePath);
 
   const verifiedFacts = data.entries.filter((e) => e.status === 'verified');
   const outdatedOrFalse = data.entries.filter(
