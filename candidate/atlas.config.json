@@ -1,5 +1,5 @@
 {
-  "mode": "js-module",
+  "mode": "command",
   "entry": "candidate/controller/missionController.js",
   "command": "python candidate/controller/mission_controller.py",
   "timeoutMs": 15000,
