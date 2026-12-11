@@ -1,20 +1,21 @@
 """
-PROJECT ATLAS - Level 1 Python Mission Controller (ATLAS-6R pick-and-place).
+PROJECT ATLAS - Level 1 & Level 2 Optimized Python Mission Controller (ATLAS-6R).
 
-Design (simple + deterministic):
-  * Every motion is a `move_joints` between IK configurations that has already been
-    validated with a swept `check_collision` (links, gripper AND carried box), so the
-    simulator never sees a failing move (failed moves count as violations).
-  * Transfers use a small lazy-PRM: candidate top-down waypoints are generated around the
-    base (polar grid between source and destination bearings, several radii/heights),
-    converted to IK configurations, and the cheapest (estimated motion time) path in the
-    complete graph is searched; only edges on the current best path are collision-checked.
-  * Sensor noise: the module is grasped at its measured pose (noise << 32 mm capture
-    radius). Once held, its pose is reported noise-free, so the true TCP->module offset is
-    measured and subtracted at placement (no XY bias is carried to Station B).
-  * Gripper slip: every close is verified (`close_gripper` + `inspect_gripper`). On
-    GRIPPER_SLIP_FAULT / empty grasp the jaws are reopened, the pose is re-read and the
-    grasp is retried (bounded attempts).
+Design (simple, deterministic, fast, zero violations):
+  * Every motion is a `move_joints` between IK configurations pre-validated with a swept
+    `check_collision` (all links, gripper AND carried box), so no live move ever fails.
+  * Direct-to-grasp & direct-to-place planning: if the swept path directly to grasp/place
+    is collision-free, execute it in 1 command; otherwise run a lazy-PRM over a dynamic
+    polar grid between start/goal bearings using the exact ATLAS-6R trapezoidal move-time
+    model (`computeJointMoveDuration` + 0.15 s command overhead) plus a joint-travel term.
+  * Post-plan path shortcutting and joint-space waypoint pull-in (binary search with an
+    8 mm collision safety margin) trims excess height/detour while preserving clearance.
+  * All collision-free motions run at `speedScale = 1.0` (verified legal in
+    `packages/robot-model/index.js`).
+  * Sensor noise: grasps within the 32 mm XY / 28 mm Z capture envelope, then reads the
+    noise-free held pose to subtract the exact TCP->module offset at placement.
+  * Gripper slip: confirms `close_gripper()` + `inspect_gripper()`; on `GRIPPER_SLIP_FAULT`
+    reopens jaws, re-senses, and retries in place (bounded attempts).
 """
 
 import heapq
@@ -28,12 +29,14 @@ sys.path.insert(0, str(REPO_ROOT / "sdk" / "python"))
 from atlas_client import AtlasClient  # noqa: E402
 
 TARGET_ID_FALLBACK = "EM-01"
-VMAX = [2.2, 2.0, 2.4, 3.2, 3.2, 4.0]   # rad/s (docs/API_AND_ROBOT.md)
+VMAX = [2.2, 2.0, 2.4, 3.2, 3.2, 4.0]   # rad/s (packages/robot-model/index.js)
+AMAX = [5.5, 5.0, 6.0, 8.0, 8.0, 10.0]  # rad/s^2 (packages/robot-model/index.js)
 MOVE_OVERHEAD = 0.15                    # s per move command
-FAST = 1.0                              # free-space speedScale (limit is 1.0)
-SLOW = 0.6                              # near-contact speedScale
-HOVER_HEIGHTS = [0.12, 0.09, 0.06, 0.16, 0.20]  # pre-grasp / pre-place clearance above target
-RELEASE_LIFT = 0.004                    # release with module centre 4 mm above resting height
+SPEED = 1.0                             # max legal speedScale (range [0.05, 1.0])
+HOVER_HEIGHTS = [0.10, 0.14, 0.06, 0.18]
+GRASP_Z_BIAS = 0.014                    # within 28 mm Z grasp envelope (incl. <=2.5 mm Z noise)
+RELEASE_LIFT = 0.030                    # 30 mm above resting center (15 mm below 45 mm drop limit)
+SMOOTH_MARGIN = 0.008                   # 8 mm clearance kept during waypoint pull-in smoothing
 MAX_GRASP_ATTEMPTS = 4
 
 
@@ -49,6 +52,7 @@ class Controller:
     def __init__(self, client):
         self.c = client
         self.edge_cache = {}
+        self._holding = False
 
     # ------------------------------------------------------------------ helpers
     def joints(self):
@@ -60,33 +64,53 @@ class Controller:
             return []
         return [s["joints"] for s in r["data"]["allSolutions"]]
 
-    def config_free(self, q):
-        r = self.c.check_collision(q)
-        return r.get("ok") and not r["data"]["colliding"]
+    def config_free(self, q, margin=0.0):
+        opts = {"safetyMargin": margin} if margin > 0 else {}
+        r = self.c.check_collision(q, opts)
+        return bool(r.get("ok") and not r["data"]["colliding"])
 
-    def segment_free(self, qa, qb):
-        key = (tuple(round(v, 6) for v in qa), tuple(round(v, 6) for v in qb), self.holding_key)
+    def segment_free(self, qa, qb, margin=0.0):
+        key = (
+            tuple(round(v, 5) for v in qa),
+            tuple(round(v, 5) for v in qb),
+            self._holding,
+            round(margin, 4),
+        )
         if key not in self.edge_cache:
-            r = self.c.check_collision({"fromJoints": qa, "toJoints": qb})
+            opts = {"safetyMargin": margin} if margin > 0 else {}
+            r = self.c.check_collision({"fromJoints": qa, "toJoints": qb}, opts)
             self.edge_cache[key] = bool(r.get("ok") and not r["data"]["colliding"])
         return self.edge_cache[key]
 
     @staticmethod
-    def move_time(qa, qb, speed=FAST):
-        return max(abs(b - a) / (v * speed) for a, b, v in zip(qa, qb, VMAX)) + MOVE_OVERHEAD
+    def move_time(qa, qb, speed=SPEED):
+        """Exact trapezoidal joint-space move duration + dispatch overhead."""
+        tmax = 0.0
+        for a, b, v, acc in zip(qa, qb, VMAX, AMAX):
+            dq = abs(b - a)
+            if dq < 1e-9:
+                continue
+            vm = v * speed
+            am = acc * speed
+            d_accel = (vm * vm) / am
+            t = 2.0 * math.sqrt(dq / am) if dq <= d_accel else (dq / vm) + (vm / am)
+            if t > tmax:
+                tmax = t
+        return tmax + MOVE_OVERHEAD
 
-    def move(self, q, speed=FAST):
+    @staticmethod
+    def edge_cost(qa, qb, speed=SPEED):
+        """Optimize simulated cycle time with a small joint-movement tie-breaker."""
+        dq_sum = sum(abs(b - a) for a, b in zip(qa, qb))
+        return Controller.move_time(qa, qb, speed) + 0.025 * dq_sum
+
+    def move(self, q, speed=SPEED):
         r = self.c.move_joints(q, {"speedScale": speed})
         if not r.get("ok"):
             raise MissionError(f"move_joints failed: {r.get('code')} {r.get('message')}")
 
-    @property
-    def holding_key(self):
-        return self._holding
-
     # ------------------------------------------------------------------ planning
     def free_ik(self, pos, yaw, seed, limit=2):
-        """Collision-free IK solutions for a top-down pose, closest to `seed` first."""
         out = []
         for q in self.ik_all(pos, yaw, seed):
             if self.config_free(q):
@@ -95,28 +119,91 @@ class Controller:
                     break
         return out
 
+    @staticmethod
+    def yaw_candidates(yaw):
+        """Square module: jaw yaws congruent mod pi/2 are equivalent; smallest twist first."""
+        base = math.atan2(math.sin(4 * yaw), math.cos(4 * yaw)) / 4.0
+        cands = [base + k * math.pi / 2 for k in (0, 1, -1, 2, -2)]
+        return sorted((y for y in cands if abs(y) <= math.pi), key=abs)
+
+    def pick_best_target_ik(self, target_fn, yaws, seed):
+        """Select collision-free (yaw, q_target) with lowest cost from `seed`."""
+        best = None
+        for yaw in yaws:
+            pos = target_fn(yaw)
+            for q in self.free_ik(pos, yaw, seed, limit=2):
+                cost = self.edge_cost(seed, q)
+                if best is None or cost < best[0]:
+                    best = (cost, yaw, q, pos)
+        if best is None:
+            raise MissionError(f"No collision-free IK near {target_fn(yaws[0])}")
+        return best[1], best[2], best[3]
+
     def waypoint_nodes(self, p_start, p_goal, yaw, seed):
         th_s = math.atan2(p_start[1], p_start[0])
         th_g = math.atan2(p_goal[1], p_goal[0])
         d = math.atan2(math.sin(th_g - th_s), math.cos(th_g - th_s))
         angles = [th_s + d * f for f in (0.0, 0.25, 0.5, 0.75, 1.0)]
-        radii = [0.22, 0.32, 0.44, 0.56, 0.68]
-        heights = [0.30, 0.45, 0.60, 0.75, 0.90]
+        radii = [0.24, 0.34, 0.44, 0.54, 0.66]
+        heights = [0.28, 0.38, 0.50, 0.64, 0.80]
         pts = []
         for th in angles:
+            ct, st = math.cos(th), math.sin(th)
             for r in radii:
                 for z in heights:
-                    pts.append((r * math.cos(th), r * math.sin(th), z))
-        for p in (p_start, p_goal):  # straight up from the endpoints
-            for dz in (0.15, 0.30, 0.45):
+                    pts.append((r * ct, r * st, z))
+        for p in (p_start, p_goal):
+            for dz in (0.10, 0.22, 0.36):
                 pts.append((p[0], p[1], p[2] + dz))
         nodes = []
         for p in pts:
-            nodes.extend(self.free_ik(p, yaw, seed, limit=2))
+            nodes.extend(self.free_ik(p, yaw, seed, limit=1))
         return nodes
 
+    def smooth_path(self, q_start, waypoints):
+        """Shortcut redundant waypoints and pull intermediate nodes closer to chord with safety margin."""
+        pts = [q_start] + list(waypoints)
+
+        # 1. Greedy shortcutting (skip intermediate nodes if direct swept segment is free)
+        i = 0
+        while i < len(pts) - 2:
+            jumped = False
+            for j in range(len(pts) - 1, i + 1, -1):
+                if self.segment_free(pts[i], pts[j]):
+                    pts = pts[: i + 1] + pts[j:]
+                    jumped = True
+                    break
+            if not jumped:
+                i += 1
+
+        # 2. Binary-search pull-in of intermediate joint waypoints toward chord midpoint
+        for idx in range(1, len(pts) - 1):
+            qa, qm, qb = pts[idx - 1], pts[idx], pts[idx + 1]
+            chord_mid = [0.5 * (a + b) for a, b in zip(qa, qb)]
+            lo, hi = 0.0, 1.0  # alpha=0 is chord_mid (shortest), alpha=1 is original qm
+            best_q = qm
+            best_cost = self.edge_cost(qa, qm) + self.edge_cost(qm, qb)
+            for _ in range(5):
+                alpha = 0.5 * (lo + hi)
+                cand = [c + alpha * (m - c) for c, m in zip(chord_mid, qm)]
+                if (
+                    self.config_free(cand, margin=SMOOTH_MARGIN)
+                    and self.segment_free(qa, cand, margin=SMOOTH_MARGIN)
+                    and self.segment_free(cand, qb, margin=SMOOTH_MARGIN)
+                ):
+                    cost = self.edge_cost(qa, cand) + self.edge_cost(cand, qb)
+                    if cost < best_cost:
+                        best_cost = cost
+                        best_q = cand
+                    hi = alpha
+                else:
+                    lo = alpha
+            pts[idx] = best_q
+
+        return pts[1:]
+
     def plan(self, q_start, q_goal, p_start, p_goal, yaw):
-        """Lazy-PRM: returns list of joint configs (excluding start) to reach q_goal."""
+        """Lazy-PRM + smoothing: returns list of joint configs (excluding start) to reach q_goal."""
         if self.segment_free(q_start, q_goal):
             return [q_goal]
         nodes = [q_start, q_goal] + self.waypoint_nodes(p_start, p_goal, yaw, q_start)
@@ -124,7 +211,6 @@ class Controller:
         log(f"planner: direct path blocked, searching {n} roadmap nodes")
         invalid = set()
         for _ in range(400):
-            # Dijkstra on complete graph with estimated move time as edge cost
             dist = [math.inf] * n
             prev = [-1] * n
             dist[0] = 0.0
@@ -135,10 +221,11 @@ class Controller:
                     continue
                 if u == 1:
                     break
+                qu = nodes[u]
                 for v in range(1, n):
                     if v == u or (min(u, v), max(u, v)) in invalid:
                         continue
-                    nd = dcur + self.move_time(nodes[u], nodes[v])
+                    nd = dcur + self.edge_cost(qu, nodes[v])
                     if nd < dist[v] - 1e-12:
                         dist[v] = nd
                         prev[v] = u
@@ -156,34 +243,23 @@ class Controller:
                     ok = False
                     break
             if ok:
-                return [nodes[i] for i in path[1:]]
+                raw = [nodes[i] for i in path[1:]]
+                return self.smooth_path(q_start, raw)
         raise MissionError("No collision-free transfer path found")
 
-    def go(self, q_goal, p_goal, yaw, speed=FAST):
+    def go(self, q_goal, p_goal, yaw, speed=SPEED):
         q0 = self.joints()
         p0 = self.c.get_end_effector_pose()["data"]["position"]
         path = self.plan(q0, q_goal, p0, p_goal, yaw)
         for q in path:
             self.move(q, speed)
 
-    @staticmethod
-    def yaw_candidates(yaw):
-        """Square module: jaw yaws congruent mod pi/2 are equivalent; smallest twist first."""
-        base = math.atan2(math.sin(4 * yaw), math.cos(4 * yaw)) / 4.0
-        cands = [base + k * math.pi / 2 for k in (0, 1, -1, 2, -2)]
-        return sorted((y for y in cands if abs(y) <= math.pi), key=abs)
-
-    def vertical_pair(self, target_fn, yaws, seed):
-        """Find (yaw, hover_q, low_q, hover_pos) with a collision-free hover->low segment.
-        `target_fn(yaw)` returns the low TCP position for that jaw yaw."""
+    def safe_hover_ik(self, pos, yaw, seed):
         for h in HOVER_HEIGHTS:
-            for yaw in yaws:
-                x, y, z_low = target_fn(yaw)
-                for q_hi in self.free_ik((x, y, z_low + h), yaw, seed, limit=3):
-                    for q_lo in self.free_ik((x, y, z_low), yaw, q_hi, limit=1):
-                        if self.segment_free(q_hi, q_lo):
-                            return yaw, q_hi, q_lo, (x, y, z_low + h)
-        raise MissionError(f"No collision-free vertical approach near {target_fn(yaws[0])}")
+            for q in self.free_ik((pos[0], pos[1], pos[2] + h), yaw, seed, limit=2):
+                if self.segment_free(seed, q):
+                    return q
+        return None
 
     # ------------------------------------------------------------------ mission
     def run(self):
@@ -194,20 +270,26 @@ class Controller:
         log(f"scenario={env['scenarioId']} obstacles={[o['id'] for o in env['obstacles']]}")
 
         held = False
-        at_grasp = False  # True while the TCP sits at a validated grasp pose
+        at_grasp = False
+        yaw = 0.0
         for attempt in range(1, MAX_GRASP_ATTEMPTS + 1):
             obj = self.c.get_object_pose(target_id)["data"]
             pos, size = obj["position"], obj["size"]
+            grasp_pos = (pos[0], pos[1], pos[2] + GRASP_Z_BIAS)
             log(f"attempt {attempt}: {target_id} measured at {[round(v, 4) for v in pos]}")
             if at_grasp:
                 tcp = self.c.get_end_effector_pose()["data"]["position"]
-                at_grasp = (math.hypot(tcp[0] - pos[0], tcp[1] - pos[1]) <= 0.015
-                            and abs(tcp[2] - pos[2]) <= 0.012)
+                at_grasp = (
+                    math.hypot(tcp[0] - pos[0], tcp[1] - pos[1]) <= 0.015
+                    and abs(tcp[2] - pos[2]) <= 0.022
+                )
             if not at_grasp:
-                yaw, q_hi, q_lo, p_hover = self.vertical_pair(
-                    lambda _y, p=pos: tuple(p), self.yaw_candidates(obj["yaw"]), self.joints())
-                self.go(q_hi, p_hover, yaw)
-                self.move(q_lo, SLOW)
+                yaw, q_grasp, p_grasp = self.pick_best_target_ik(
+                    lambda _y, p=grasp_pos: p,
+                    self.yaw_candidates(obj["yaw"]),
+                    self.joints(),
+                )
+                self.go(q_grasp, p_grasp, yaw)
             res = self.c.close_gripper()
             grip = self.c.inspect_gripper()["data"]
             if res.get("ok") and grip.get("holdingObjectId") == target_id:
@@ -217,40 +299,36 @@ class Controller:
             log(f"grasp failed: {res.get('code')} - {res.get('message')}; reopening and retrying")
             self.c.open_gripper()
             if res.get("code") == "GRIPPER_SLIP_FAULT":
-                at_grasp = True   # transient slip: module still in the jaws' envelope, re-sense and retry in place
+                at_grasp = True
             else:
                 at_grasp = False
-                self.move(q_hi, SLOW)  # empty grasp: back off to the hover, re-sense, re-approach
+                q_back = self.safe_hover_ik(pos, yaw, self.joints())
+                if q_back is not None:
+                    self.move(q_back)
         if not held:
             raise MissionError("Unable to grasp module")
         self._holding = True
         self.edge_cache.clear()
 
-        # True offset TCP -> module (held pose is noise-free); keep the same yaw at place
+        # Measure exact noise-free TCP -> module offset while held
         tcp = self.c.get_end_effector_pose()["data"]["position"]
         true_obj = self.c.get_object_pose(target_id)["data"]["position"]
         off = [true_obj[i] - tcp[i] for i in range(3)]
         log(f"sensor/grasp offset dXY=({off[0] * 1000:.1f}, {off[1] * 1000:.1f}) mm")
-
-        # Lift straight back out (retrace approach segment, already validated empty-handed)
-        if self.segment_free(self.joints(), q_hi):
-            self.move(q_hi, SLOW)
 
         surface = dest.get("surfaceZ", dest["position"][2] - size[2] / 2)
         obj_z = surface + size[2] / 2 + RELEASE_LIFT
         grasp_yaw = yaw
 
         def place_target(y):
-            # the offset is rigid in the TCP frame: rotate it by the change in jaw yaw
             d = y - grasp_yaw
             ox = off[0] * math.cos(d) - off[1] * math.sin(d)
             oy = off[0] * math.sin(d) + off[1] * math.cos(d)
             return (dest["position"][0] - ox, dest["position"][1] - oy, obj_z - off[2])
 
         place_yaws = sorted(self.yaw_candidates(grasp_yaw), key=lambda y: abs(y - grasp_yaw))
-        yaw, p_hi, p_lo, p_hover = self.vertical_pair(place_target, place_yaws, self.joints())
-        self.go(p_hi, p_hover, yaw)
-        self.move(p_lo, SLOW)
+        yaw, q_place, p_place = self.pick_best_target_ik(place_target, place_yaws, self.joints())
+        self.go(q_place, p_place, yaw)
 
         if self.c.inspect_gripper()["data"].get("holdingObjectId") != target_id:
             raise MissionError("Module lost during transfer")
@@ -260,14 +338,11 @@ class Controller:
         self._holding = False
         self.edge_cache.clear()
 
-        # Retreat upward clear of the module
-        q_now = self.joints()
-        if self.segment_free(q_now, p_hi):
-            self.move(p_hi, FAST)
-
         status = self.c.get_mission_status()["data"]
-        log(f"mission: success={status['success']} reason={status['reason']} "
-            f"placementError={status.get('placementError')}")
+        log(
+            f"mission: success={status['success']} reason={status['reason']} "
+            f"placementError={status.get('placementError')}"
+        )
         return status
 
 
